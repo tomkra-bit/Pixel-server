@@ -1,0 +1,4 @@
+gemini-webapi>=2.1
+mcp>=2.3,<3
+uvicorn
+httpx
