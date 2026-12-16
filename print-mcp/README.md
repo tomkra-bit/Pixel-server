@@ -8,7 +8,8 @@
 
 - המדפסת מחוברת ל-Wi-Fi הביתי ותומכת ב-AirPrint, כלומר מקבלת עבודות IPP בפורמט Apple URF.
 - Claude שולח PDF או תמונה. Ghostscript הופך אותם לתמונה בגווני אפור, והשרת שולח אותה למדפסת ב-IPP.
-- לא צריך CUPS ולא צריך את הדרייבר של Xerox. ב-Termux ה-Ghostscript נבנה בלי CUPS, ולכן כשאין לו פלט URF, השרת אורז את ה-URF בעצמו.
+- לא צריך CUPS ולא צריך את הדרייבר של Xerox. השרת תמיד אורז את ה-URF בעצמו (sGray 8-bit), כי ה-URF של Ghostscript מסמן "device gray" והמדפסת דוחה אותו עם `URF ERROR - StImageInfo.ubColorSpace < 2` (קוד 11-1114).
+- `printer_status` מציג גם את גרסת השרת ואת הפורמט שהוא שולח, כדי לוודא שהגרסה המעודכנת רצה.
 
 ## כלים
 

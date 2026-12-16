@@ -32,6 +32,7 @@ AUTH_TOKEN = os.getenv("MCP_AUTH_TOKEN", "")
 MAX_PAGES = int(os.getenv("MAX_PAGES", "30"))        # sheets per call (pages x copies)
 MAX_BYTES = 40 * 1024 * 1024
 GS = os.getenv("GS_BIN", "gs")
+VERSION = "2026-12-16 (URF sGray fix)"
 logging.getLogger("httpx").setLevel(logging.WARNING)  # don't log every request (the URL is harmless, but noisy)
 
 mcp = MCPServer(
@@ -232,73 +233,90 @@ def parse_pages(spec: str | None, total: int) -> list[int]:
 def pick_format(attrs: dict) -> tuple[str, str, int]:
     """-> (mime type, ghostscript device, dpi) from what the printer advertises and this gs build has.
 
-    Termux builds Ghostscript without CUPS, so it may lack the raster devices; then Ghostscript
-    renders plain grayscale and this file packs it into Apple URF itself (device "pgmraw").
+    For URF, Ghostscript only renders plain pixels (pgmraw or ppmraw) and this file packs the URF
+    itself. Ghostscript's own urfgray device marks pages as colour space 4 ("device gray"), which the
+    Phaser 3020 firmware rejects with "URF ERROR - StImageInfo.ubColorSpace < 2" (error 11-1114).
+    The packer writes sGray (0) or sRGB (1), the same as CUPS and iOS.
     """
     fmts = attrs.get("document-format-supported", [])
-    have = gs_devices()
     if "image/urf" in fmts:
-        urf = ",".join(attrs.get("urf-supported", []))
-        m = re.search(r"RS(\d+)", urf)
-        dpi = 600 if "600" in urf else (int(m[1]) if m else 600)
-        dev = next((d for d in ("urfgray", "urf", "appleraster") if d in have), "pgmraw")
-        return "image/urf", dev, dpi
-    if "image/pwg-raster" in fmts and "pwgraster" in have:
+        urf = [k.upper() for k in attrs.get("urf-supported", [])]
+        res = [int(x) for k in urf if k.startswith("RS") for x in re.findall(r"\d+", k)]
+        dpi = 600 if 600 in res else (min(res) if res else 600)
+        # Gray when the printer lists W8 (or lists no colour modes); else 24-bit sRGB.
+        gray = "W8" in urf or not any(k.startswith("SRGB") for k in urf)
+        return "image/urf", "pgmraw" if gray else "ppmraw", dpi
+    if "image/pwg-raster" in fmts and "pwgraster" in gs_devices():
         res = [r for r in attrs.get("pwg-raster-document-resolution-supported", []) if isinstance(r, tuple)]
         dpi = 600 if any(r[0] == 600 for r in res) else (res[0][0] if res else 600)
         return "image/pwg-raster", "pwgraster", dpi
     raise ToolError(f"The printer doesn't accept Apple URF. It lists: {', '.join(fmts) or 'nothing'}")
 
 
-# ---- Apple URF writer (used when Ghostscript has no URF device) ----
+# ---- Apple URF writer ----
+# Layout as in CUPS (cups/raster-stream.c) and ppm2pwg: "UNIRAST\0", page count, then per page a
+# 32-byte header and PackBits-style rows. Colour space: 0 = sGray, 1 = sRGB (4 = device gray is
+# what the printer refuses).
 
-_RUN = re.compile(rb"(.)\1*", re.S)
+URF_SGRAY, URF_SRGB = 0, 1
 
 
-def _urf_line(line: bytes) -> bytes:
-    """PackBits-style row: 0..127 = next pixel repeated b+1 times; 129..255 = 257-b literal pixels."""
+@functools.cache
+def _run_re(bpp: int) -> re.Pattern:
+    return re.compile(rb"(.{%d})\1*" % bpp, re.S)  # a pixel and its repeats; keeps pixel alignment
+
+
+def _urf_line(line: bytes, bpp: int) -> bytes:
+    """One row in units of bpp-byte pixels: 0..127 = next pixel repeated b+1 times;
+    129..255 = 257-b literal pixels."""
     out, lit = bytearray(), bytearray()
 
     def flush():
         while lit:
-            chunk = lit[:128]
-            del lit[:128]
-            out.append(257 - len(chunk) if len(chunk) > 1 else 0)
+            chunk = lit[:128 * bpp]
+            del lit[:128 * bpp]
+            n = len(chunk) // bpp
+            out.append(257 - n if n > 1 else 0)
             out.extend(chunk)
-    for m in _RUN.finditer(line):
-        n = m.end() - m.start()
+    for m in _run_re(bpp).finditer(line):
+        n = (m.end() - m.start()) // bpp
         if n == 1:
-            lit.append(line[m.start()])
+            lit.extend(m[1])
             continue
         flush()
         while n:
             k = min(n, 128)
             out.append(k - 1)
-            out.append(line[m.start()])
+            out.extend(m[1])
             n -= k
     flush()
     return bytes(out)
 
 
-def _urf_page(pix: bytes, w: int, h: int, dpi: int) -> bytes:
-    # 8-bit gray (colour space 0), one-sided, normal quality; same layout Ghostscript writes.
-    out = bytearray(struct.pack(">BBBB8xIII8x", 8, 0, 1, 4, w, h, dpi))
+def _urf_page(pix: bytes, w: int, h: int, dpi: int, bpp: int) -> bytes:
+    # bits/pixel, colour space, duplex 1 = one-sided, quality 4 = normal, media type/slot 0 = auto.
+    cs = URF_SGRAY if bpp == 1 else URF_SRGB
+    out = bytearray(struct.pack(">BBBB8xIII8x", 8 * bpp, cs, 1, 4, w, h, dpi))
+    stride = w * bpp
     y = 0
     while y < h:
-        row = pix[y * w:(y + 1) * w]
+        row = pix[y * stride:(y + 1) * stride]
         rep = 1
-        while y + rep < h and rep < 256 and pix[(y + rep) * w:(y + rep + 1) * w] == row:
+        while y + rep < h and rep < 256 and pix[(y + rep) * stride:(y + rep + 1) * stride] == row:
             rep += 1
         out.append(rep - 1)
-        out.extend(_urf_line(row))
+        out.extend(_urf_line(row, bpp))
         y += rep
     return bytes(out)
 
 
-def _read_pgm(path: Path) -> tuple[int, int, bytes]:
+def _read_pnm(path: Path) -> tuple[int, int, int, bytes]:
+    """-> (width, height, bytes per pixel, pixels) of a binary PGM (P5) or PPM (P6)."""
     d = path.read_bytes()
-    m = re.match(rb"P5\s+(?:#[^\n]*\n\s*)*(\d+)\s+(\d+)\s+(\d+)\s", d)
-    return int(m[1]), int(m[2]), d[m.end():]
+    m = re.match(rb"P([56])\s+(?:#[^\n]*\n\s*)*(\d+)\s+(\d+)\s+(\d+)\s", d)
+    if not m or int(m[4]) != 255:
+        raise ToolError("Ghostscript wrote an unexpected image format")
+    return int(m[2]), int(m[3]), 1 if m[1] == b"5" else 3, d[m.end():]
 
 
 @functools.cache
@@ -308,23 +326,25 @@ def gs_devices() -> set[str]:
 
 
 def render(pdf: Path, pages: list[int], device: str, dpi: int, work: Path) -> bytes:
-    out = work / ("page-%03d.pgm" if device == "pgmraw" else "job.raster")
+    pnm = device in ("pgmraw", "ppmraw")
+    out = work / ("page-%03d.pnm" if pnm else "job.raster")
     cmd = [GS, "-q", "-dNOPAUSE", "-dBATCH", "-dSAFER", f"-sDEVICE={device}", f"-r{dpi}",
            "-sPAPERSIZE=a4", "-dFIXEDMEDIA", "-dPDFFitPage",
            f"-sPageList={','.join(map(str, pages))}", f"-sOutputFile={out}"]
-    if device in ("pwgraster", "urf", "appleraster"):  # CUPS-raster family: ask for 8-bit gray
+    if device == "pwgraster":  # CUPS-raster family: ask for 8-bit sGray
         cmd += ["-dcupsColorSpace=18", "-dcupsBitsPerColor=8", "-dcupsColorOrder=0"]
     r = subprocess.run(cmd + [str(pdf)], capture_output=True, text=True, timeout=600)
-    files = sorted(work.glob("page-*.pgm")) if device == "pgmraw" else [out]
+    files = sorted(work.glob("page-*.pnm")) if pnm else [out]
     if r.returncode != 0 or not files or not files[0].exists():
         raise ToolError(f"Ghostscript could not render the file: {(r.stderr or r.stdout).strip()[-400:]}")
-    if device == "pgmraw":
-        body = b"".join(_urf_page(pix, w, h, dpi) for w, h, pix in map(_read_pgm, files))
-        return b"UNIRAST\0" + struct.pack(">I", len(files)) + body
-    data = out.read_bytes()
-    if data[:8] == b"UNIRAST\0" and data[8:12] == b"\0\0\0\0":
-        data = data[:8] + struct.pack(">I", len(pages)) + data[12:]  # some gs builds leave the page count at 0
-    return data
+    if pnm:
+        body = bytearray()
+        for f in files:
+            w, h, bpp, pix = _read_pnm(f)
+            body += _urf_page(pix, w, h, dpi, bpp)
+            f.unlink()  # a 600 dpi page is ~35 MB; don't keep them all
+        return b"UNIRAST\0" + struct.pack(">I", len(files)) + bytes(body)
+    return out.read_bytes()
 
 
 JOB_STATES = {3: "pending", 4: "held", 5: "printing", 6: "stopped", 7: "canceled", 8: "aborted", 9: "completed"}
@@ -385,7 +405,7 @@ def print_file(source: str, pages: str | None = None, copies: int = 1, title: st
             job = next((g for g in groups if g["_group"] == TAG_JOB), {})
             ids.append(job.get("job-id", ["?"])[0])
     return (f"Sent {len(wanted)} page(s) x {copies} cop{'y' if copies == 1 else 'ies'} "
-            f"({mime}, {dpi} dpi). Job id(s): {', '.join(map(str, ids))}. "
+            f"({mime}{' sGray' if device == 'pgmraw' else ' sRGB' if device == 'ppmraw' else ''}, {dpi} dpi). Job id(s): {', '.join(map(str, ids))}. "
             "Use printer_status to see whether it finished.")
 
 
@@ -403,6 +423,13 @@ def printer_status() -> str:
         lines.append(f"Toner {name}: {level}%" if level >= 0 else f"Toner {name}: unknown")
     if a.get("media-ready"):
         lines.append(f"Paper loaded: {', '.join(map(str, a['media-ready']))}")
+    try:
+        mime, device, dpi = pick_format(a)
+        kind = {"pgmraw": "8-bit sGray", "ppmraw": "24-bit sRGB"}.get(device, device)
+        lines.append(f"Server: print-mcp {VERSION}; sends {mime} {kind} at {dpi} dpi "
+                     f"(printer lists URF: {','.join(a.get('urf-supported', [])) or '?'})")
+    except Exception as e:
+        lines.append(f"Server: print-mcp {VERSION}; format problem: {e}")
     try:
         _, groups = ipp(OP_GET_JOBS, [(T_KEYWORD, "which-jobs", "all"), (T_INT, "limit", 5),
                                       (T_KEYWORD, "requested-attributes",
