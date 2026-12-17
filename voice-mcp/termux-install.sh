@@ -45,9 +45,8 @@ export WA_MCP_TOKEN=
 export VOICE_CHAT_JIDS=
 export POLL_SECONDS=120
 export WHISPER_THREADS=4
-# Optional push when a transcript is ready (ntfy topic URL + token). Quiet 20:00-07:00.
-export NTFY_URL=
-export NTFY_TOKEN=
+# Push when a transcript is ready: uses the home ntfy from ~/.notify.env automatically.
+# No push 20:00-07:00.
 export QUIET_HOURS=20-7
 ENV
 fi

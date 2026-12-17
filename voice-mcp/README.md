@@ -86,6 +86,6 @@ cd ~/pixel-server/voice-mcp
 
 ### 5. פוש (אחרי ש-ntfy רץ)
 
-- למלא `NTFY_URL` (כתובת הערוץ) ו-`NTFY_TOKEN` ב-`~/.voice-mcp.env`, ולהפעיל מחדש.
+- אין מה להגדיר: השרת קורא את `NTFY_URL`, `NTFY_TOKEN` ו-`NTFY_TOPIC` מ-`~/.notify.env` של `notify/` בכל שליחה, כך שהטוקן לא מועתק. אחרי שה-ntfy עובד, להפעיל מחדש את השרת ולבדוק ש-`voice_status` מראה `Push: on`.
 
 </div>

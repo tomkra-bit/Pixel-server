@@ -45,8 +45,9 @@ LANGUAGE = os.getenv("WHISPER_LANGUAGE", "he")
 MAX_AUDIO_SECONDS = int(os.getenv("MAX_AUDIO_SECONDS", "1200"))
 FFMPEG = os.getenv("FFMPEG_BIN", "ffmpeg")
 # Optional push when a transcript is ready (ntfy). Title only: notes may hold patient details.
-NTFY_URL = os.getenv("NTFY_URL", "")                # full topic URL, e.g. http://127.0.0.1:2586/tom-alerts
-NTFY_TOKEN = os.getenv("NTFY_TOKEN", "")
+# By default it reuses the home ntfy set up by notify/ (~/.notify.env), read at run time so the
+# token is never copied. NTFY_URL here overrides it.
+NOTIFY_ENV = Path(os.getenv("NOTIFY_ENV", Path.home() / ".notify.env")).expanduser()
 QUIET_HOURS = os.getenv("QUIET_HOURS", "20-7")      # local hours with no push
 LOCAL_TZ = os.getenv("LOCAL_TZ", "Asia/Jerusalem")
 
@@ -332,15 +333,33 @@ def quiet_now() -> bool:
     return hour >= start or hour < end if start > end else start <= hour < end
 
 
-def push(title: str) -> None:
+def ntfy_settings() -> dict:
+    cfg = {}
+    if NOTIFY_ENV.is_file():
+        for line in NOTIFY_ENV.read_text().splitlines():
+            m = re.match(r"\s*(?:export\s+)?(NTFY_URL|NTFY_TOKEN|NTFY_TOPIC)=(.*)$", line)
+            if m:
+                cfg[m[1]] = m[2].strip().strip("'\"")
+    for k in ("NTFY_URL", "NTFY_TOKEN", "NTFY_TOPIC"):
+        if os.getenv(k):
+            cfg[k] = os.getenv(k)
+    return cfg if cfg.get("NTFY_URL") else {}
+
+
+def push(message: str) -> None:
     """Title-only push; held back in quiet hours (the transcript waits in voice_notes)."""
-    if not NTFY_URL or quiet_now():
+    cfg = ntfy_settings()
+    if not cfg or quiet_now():
         return
     try:
-        h = {"Tags": "memo"}  # headers must stay ASCII; the Hebrew text goes in the body
-        if NTFY_TOKEN:
-            h["Authorization"] = f"Bearer {NTFY_TOKEN}"
-        httpx.post(NTFY_URL, content=title.encode(), headers=h, timeout=15)
+        h = {"Authorization": f"Bearer {cfg['NTFY_TOKEN']}"} if cfg.get("NTFY_TOKEN") else {}
+        if cfg.get("NTFY_TOPIC"):  # JSON publish to the server root, as notify/ does
+            r = httpx.post(cfg["NTFY_URL"], headers=h, timeout=15, json={
+                "topic": cfg["NTFY_TOPIC"], "title": "הקלטה קולית", "message": message,
+                "priority": 3, "tags": ["memo"]})
+        else:                      # NTFY_URL is the topic URL itself
+            r = httpx.post(cfg["NTFY_URL"], headers={**h, "Tags": "memo"}, content=message.encode(), timeout=15)
+        r.raise_for_status()
     except Exception as e:
         log.warning("push failed: %s", e)
 
@@ -450,7 +469,7 @@ def voice_status() -> str:
         f"Notes: " + (", ".join(f"{k} {v}" for k, v in sorted(counts.items())) or "none yet"),
         f"Model: {Path(WHISPER_MODEL).name} ({'present' if Path(WHISPER_MODEL).exists() else 'MISSING'}), "
         f"whisper-cli {'present' if Path(WHISPER_BIN).exists() else 'MISSING'}, {WHISPER_THREADS} threads",
-        f"Push: {'on, quiet ' + QUIET_HOURS if NTFY_URL else 'off'}",
+        f"Push: {'on, quiet ' + QUIET_HOURS if ntfy_settings() else 'off'}",
     ]
     if speed:
         lines.append("Recent speed: " + "; ".join(f"{r['a']:.0f}s audio in {r['w']:.0f}s" for r in speed))
